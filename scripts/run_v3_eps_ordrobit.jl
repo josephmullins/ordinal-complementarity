@@ -14,7 +14,7 @@ using LinearAlgebra, Random, Statistics, JLD2, Optim, Printf
 const REPO = joinpath(@__DIR__, "..")
 for f in ["parametric_models.jl", "parametric_models_v3.jl", "parametric_models_v3_eps.jl", "prepare_data.jl",
           "estimation.jl", "estimation_multiperiod.jl", "estimation_multiperiod_v3.jl",
-          "estimation_multiperiod_v3_eps.jl", "parametric_models_v3_robit.jl", "investment_groups.jl"]
+          "estimation_multiperiod_v3_eps.jl", "parametric_models_v3_robit.jl", "investment_groups.jl", "nonparametric_transition_v3.jl"]
     include(joinpath(REPO, "src", f))
 end
 
@@ -186,8 +186,13 @@ end
 
 # ── stage 3: add a skill-specific squared investment term, from the per-skill fit ──
 function stage_quad()
-    F = load(outp("pertheta")); pv2, psk2 = F["params_v3_eps"], F["params_skill"]
+    F = load(get(ENV, "WARM_FROM", outp("pertheta"))); pv2, psk2 = F["params_v3_eps"], F["params_skill"]
     ts = [per_theta_quad_from_per_theta(s) for s in pv2.trans_specs]
+    qseed = parse(Int, get(ENV, "QUAD_SEED", "0"))   # 0 = exact embedding (δ = 0); k > 0 = δ ~ N(0, 0.05²)
+    if qseed > 0
+        rq = MersenneTwister(3000 + qseed)
+        ts = [OrderedRobitPerThetaQuadV3(s.c_raw, s.μ, s.β_raw, 0.05 .* randn(rq, length(s.δ)), s.γP, s.γω, s.ν) for s in ts]
+    end
     for g in eachindex(TG)
         Πa = _make_build_fn(pv2.trans_specs[g], r_θ, r_I)(pack_ordrobit(pv2.trans_specs[g]), 2.0, 2.0)
         Πb = _make_build_fn(ts[g], r_θ, r_I)(pack_ordrobit(ts[g]), 2.0, 2.0)
@@ -199,7 +204,7 @@ function stage_quad()
     for (g, s) in enumerate(pv.trans_specs)
         @printf("  group %d: β_θ = %s  δ_θ = %s\n", g, round.(exp.(s.β_raw); digits = 3), round.(s.δ; digits = 3))
     end
-    save_fit(outp("perthetaQ"), pv, psk, γ, ξ, w, ll, "per-theta + I^2")
+    save_fit(outp("perthetaQ" * (qseed == 0 ? "" : "s$(qseed)")), pv, psk, γ, ξ, w, ll, "per-theta + I^2")
 end
 
 # ── diagnostic: per-skill (then + I²) technology with every other block WARM from a given fit ──
@@ -257,7 +262,109 @@ function stage_period()
     save_fit(outp("period"), pv, psk, γ, ξ, w, ll, "per-theta, period-specific"; tg = TG_PERIOD)
 end
 
-if MODE == "period"
+# ── robit NN K units, WARM from a converged fit (default: this seed's per-skill fit) ──
+# Every non-technology block starts at that fit's estimates. The NN cannot embed the
+# per-skill form exactly, so its hidden layer is fitted to that fit's posteriors from
+# NN_STARTS random starts (best kept; the per-skill transition negll at the same
+# posteriors is printed for comparison), then full EM.
+function stage_nnwarm()
+    src = get(ENV, "WARM_FROM", outp("pertheta"))
+    F = load(src); pvw, pskw = F["params_v3_eps"], F["params_skill"]
+    ξt = collapse_xi_over_eps(F["xi_sum_z"], R_P, R_ω, R_Y, T - 1, r_θ, r_I)
+    nnseed = parse(Int, get(ENV, "NN_SEED", "1")); rng = MersenneTwister(2000 + 100 * nnseed + SEED)
+    ts = Vector{RobitNNTransitionV3}(undef, length(TG))
+    for (g, grp) in enumerate(TG)
+        Q = [reduce(.+, [_qsum_from_xi(ξt[z][t]) for t in grp]) for z in 1:R_P*R_ω]
+        sw = pvw.trans_specs[g]
+        v_src = transition_negll_ordrobit(typeof(sw), pack_ordrobit(sw), Q, r_θ, r_I, NU, R_P, R_ω;
+                                        θ_grid = collect(1.0:r_θ), I_grid = collect(1.0:r_I), P_grid = collect(1.0:R_P), ω_grid = collect(1.0:R_ω))
+        best, bv = nothing, Inf
+        for s in 1:NN_STARTS
+            sp = mstep_transition_v3_grouped([initialize_robit_nn_v3(r_θ, K_NN; rng, ν = NU)], ξt, [grp],
+                                             r_θ, r_I, R_P, R_ω)[1]
+            v = transition_negll_robit_nn_v3(pack_robit_nn_v3(sp), Q, r_θ, r_I, K_NN, NU, R_P, R_ω)
+            v < bv && (best = sp; bv = v)
+        end
+        ts[g] = best
+        @printf("  NN K=%d init group %d (fixed posteriors): negll %.1f vs per-skill %.1f (%+.1f), params %d vs %d\n",
+                K_NN, g, bv, v_src, v_src - bv, length(pack_robit_nn_v3(best)), length(pack_ordrobit(sw)))
+    end
+    println("\n=== NN K=$K_NN WARM from $(basename(src)) (LL $(round(F["best_ll"]; digits = 1))) ==="); flush(stdout)
+    t0 = time(); pv, psk, γ, ξ, w, ll = run_em(merge(pvw, (; trans_specs = ts)), pskw)
+    np_nn = sum(s -> length(pack_robit_nn_v3(s)), pv.trans_specs); np_src = sum(s -> length(pack_ordrobit(s)), pvw.trans_specs)
+    @printf("NN K=%d WARM done: LL = %.1f  (%+.1f vs source; tech params %d vs %d; ΔBIC = %+.1f, negative favours NN)  (%.0f min)  max|log_w| = %s\n",
+            K_NN, ll, ll - F["best_ll"], np_nn, np_src, -2 * (ll - F["best_ll"]) + (np_nn - np_src) * log(N),
+            (time() - t0) / 60, string([round(maximum(abs.(s.log_w)); digits = 1) for s in pv.trans_specs])); flush(stdout)
+    save_fit(outp("nnwarmK$(K_NN)" * (nnseed == 1 ? "" : "s$(nnseed)")), pv, psk, γ, ξ, w, ll, "robit NN K=$K_NN warm")
+end
+
+# ── continue EM from a saved fit (e.g. at a tighter TOL), same specification ──
+function stage_refine()
+    src = get(ENV, "WARM_FROM", outp("pertheta")); F = load(src)
+    println("\n=== REFINE $(basename(src)) (LL $(round(F["best_ll"]; digits = 1))) at TOL=$TOL ==="); flush(stdout)
+    t0 = time(); pv, psk, γ, ξ, w, ll = run_em(F["params_v3_eps"], F["params_skill"])
+    @printf("REFINE done: LL = %.1f  (%+.1f vs source, %.0f min)\n", ll, ll - F["best_ll"], (time() - t0) / 60); flush(stdout)
+    save_fit(replace(src, ".jld2" => "_refined.jld2"), pv, psk, γ, ξ, w, ll, F["stage"] * " (refined)")
+end
+
+# ── fully nonparametric (saturated) technology, EM from a converged fit's Π_z ──
+function stage_np()
+    src = get(ENV, "WARM_FROM", outp("pertheta")); F = load(src); pvw, pskw = F["params_v3_eps"], F["params_skill"]
+    pooled = get(ENV, "NP_POOLED", "0") == "1"
+    ts = [nonparam_from_spec(s, r_θ, r_I, R_P, R_ω; pooled) for s in pvw.trans_specs]
+    lab = get(ENV, "NP_LABEL", "")
+    println("\n=== NONPARAMETRIC technology (pooled=$pooled) from $(basename(src)) (LL $(round(F["best_ll"]; digits = 1))) ==="); flush(stdout)
+    t0 = time(); pv, psk, γ, ξ, w, ll = run_em(merge(pvw, (; trans_specs = ts)), pskw)
+    np_ = sum(n_trans_params, pv.trans_specs)
+    @printf("NONPARAMETRIC done: LL = %.1f  (%+.1f vs source; tech params %d)  (%.0f min)\n", ll, ll - F["best_ll"], np_, (time() - t0) / 60); flush(stdout)
+    save_fit(outp("np" * (pooled ? "pool" : "") * lab), pv, psk, γ, ξ, w, ll, "nonparametric" * (pooled ? " pooled" : ""))
+end
+
+# ── saturated-index ordered robit: η(θ, I) free in every cell, regimes as in the baseline ──
+# From a per-skill (or quadratic) fit: exact embedding. From any other fit (e.g. the NN):
+# additive → per-skill → saturated fitted to that fit's posteriors, then full EM.
+function stage_sat()
+    src = get(ENV, "WARM_FROM", outp("pertheta")); F = load(src); pvw, pskw = F["params_v3_eps"], F["params_skill"]
+    s1 = pvw.trans_specs[1]
+    ts = if s1 isa Union{OrderedRobitPerThetaV3, OrderedRobitPerThetaQuadV3}
+        [sat_from_spec(s, r_θ, r_I) for s in pvw.trans_specs]
+    else
+        ξt = collapse_xi_over_eps(F["xi_sum_z"], R_P, R_ω, R_Y, T - 1, r_θ, r_I)
+        map(enumerate(TG)) do (g, grp)
+            add = mstep_transition_v3_grouped([initialize_ordrobit_add_v3(r_θ; rng = MersenneTwister(g), ν = NU)], ξt, [grp], r_θ, r_I, R_P, R_ω)[1]
+            pt = mstep_transition_v3_grouped([per_theta_from_add(add, r_θ)], ξt, [grp], r_θ, r_I, R_P, R_ω)[1]
+            mstep_transition_v3_grouped([sat_from_spec(pt, r_θ, r_I)], ξt, [grp], r_θ, r_I, R_P, R_ω)[1]
+        end
+    end
+    if s1 isa OrderedRobitPerThetaV3
+        for g in eachindex(TG)
+            Πa = _make_build_fn(s1 isa OrderedRobitPerThetaV3 ? pvw.trans_specs[g] : s1, r_θ, r_I)(pack_ordrobit(pvw.trans_specs[g]), 2.0, 2.0)
+            Πb = _make_build_fn(ts[g], r_θ, r_I)(pack_ordrobit(ts[g]), 2.0, 2.0)
+            @printf("  embedding check group %d: max|ΔΠ| = %.2e\n", g, maximum(abs.(Πa .- Πb)))
+        end
+    end
+    lab = get(ENV, "SAT_LABEL", "")
+    println("\n=== SATURATED-INDEX ordered robit from $(basename(src)) (LL $(round(F["best_ll"]; digits = 1))) ==="); flush(stdout)
+    t0 = time(); pv, psk, γ, ξ, w, ll = run_em(merge(pvw, (; trans_specs = ts)), pskw)
+    np_ = sum(s -> length(pack_ordrobit(s)), pv.trans_specs)
+    @printf("SATURATED-INDEX done: LL = %.1f  (%+.1f vs source; tech params %d)  (%.0f min)\n", ll, ll - F["best_ll"], np_, (time() - t0) / 60); flush(stdout)
+    for (g, s) in enumerate(pv.trans_specs)
+        η = reshape(vcat(0.0, s.η), r_θ, r_I)
+        println("  group $g η(θ rows, I cols):"); for θ in 1:r_θ; println("    ", join([@sprintf("%7.3f", η[θ, i]) for i in 1:r_I])); end
+        @printf("  group %d γP = %.3f  γω = %.3f\n", g, s.γP, s.γω)
+    end
+    save_fit(outp("sat" * lab), pv, psk, γ, ξ, w, ll, "saturated-index ordered robit")
+end
+
+if MODE == "sat"
+    stage_sat()
+elseif MODE == "np"
+    stage_np()
+elseif MODE == "refine"
+    stage_refine()
+elseif MODE == "nnwarm"
+    stage_nnwarm()
+elseif MODE == "period"
     stage_period()
 elseif MODE == "direct"
     stage_direct()

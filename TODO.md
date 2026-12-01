@@ -4,21 +4,44 @@ Current paper/slide numbers come from the 24-start regularized fit
 (`output/estimation_v3_eps_reg.jld2`, seed 1009, LL −1,109,721.3, λ_logw = 0.01)
 and its B=200 child bootstrap (`output/bootstrap_reg.jld2`).
 
-## NEXT: choose the technology specification methodically (added 2026-11-20)
+## DONE: technology specification comparison (2026-11-20 → 30) — keep per-skill ordered robit
 
-The new pipeline (below) changed the results substantially, so the technology
-form has to be chosen by a documented comparison, not by default. On the same data
-(`R_I=4 NO_PIAT3=1 GROUP_INV=1 BINS=5 AGEBIN=1 TIDY=1`), several cold-start seeds each,
-fit and compare by LL / BIC, seed agreement, and the shape of Π̄:
+Same data as the pipeline below (`R_I=4 NO_PIAT3=1 GROUP_INV=1 BINS=5 AGEBIN=1 TIDY=1`,
+TG = [[1,2,3],[4,5,6]]), all fits run to EM convergence at max|ΔΠ| < 1e-5, all via
+`scripts/run_v3_eps_ordrobit.jl` (MODE shown). Tech-param counts are totals over both groups.
 
-- per-skill ordered robit (current q5a spec, `OrderedRobitPerThetaV3`);
-- per-skill + a quadratic in investment for some skill levels only
-  (`OrderedRobitPerThetaQuadV3` currently puts δ_θ·I² on every θ — needs a variant with
-  δ_θ = 0 for the other levels; `MODE=quad` in `run_v3_eps_ordrobit.jl`);
-- robit NN with K = 2 and K = 3 (`MODE=nn K=2|3`).
+| Spec (MODE) | LL | tech params | vs per-skill |
+|---|---|---|---|
+| per-skill ordered robit (`pertheta`, then `refine`) | −725,862.4 | 24 | benchmark |
+| robit NN K=2, warm from per-skill (`nnwarm K=2`, several starts) | best −725,875.3 | 30 | −12.9; ΔBIC +81 |
+| robit NN K=3, warm from per-skill (`nnwarm K=3`, 7 starts) | best −725,863.3 | 42 | −0.9; ΔBIC +156 |
+| per-skill + δ_θ·I² on every θ (`quad`, 4 starts) | −725,856.4 (all starts) | 32 | +6.0; LR p≈0.15; ΔBIC +61 |
+| saturated index η(θ,I), common cutpoints, regime as baseline (`sat`, 2 starts) | −725,842.8 (both starts) | 40 | +19.6; LR p≈0.001; ΔBIC +108; ΔAIC −7 |
+| fully nonparametric Π(θ′\|θ,I), pooled over regimes (`np NP_POOLED=1`) | −726,244.3 | 96 | −382 (drops regime) — rejected |
+| fully nonparametric by regime (`np`, 864 params) | not run to convergence | 864 | cancelled (overfitting, ΔΠ growing) |
 
-Then check whether the OC/OS, t± and counterfactual conclusions move across the
-specifications that the data cannot tell apart.
+Findings:
+- **NN**: multimodal (start LLs spread by ~30; some starts have max|log_w| ≈ 100). Never beats
+  per-skill on BIC. Ages 6–13 shape is the same as per-skill; at ages 0–5 every NN fit removes
+  the per-skill complementarity at the θ 3→4 step — that comes from smoothing across θ, not data.
+- **Quad**: all starts agree; δ small except δ_θ4 = −0.18 at ages 0–5, which makes the θ=4, I=1
+  crossing more extreme. Not worth 8 params.
+- **Saturated index** (`OrderedRobitSatV3`, nests per-skill and quad): both starts reach identical
+  estimates. Agrees with per-skill everywhere the cells are thick, including the early-childhood
+  θ 3→4 × I 2→4 complementarity. The only real departure is the corner (θ=4, I=1): at ages 0–5
+  Pr(θ′≥2) falls from 0.77 to 0.11; at ages 6–13 Pr(θ′≥4) from 0.57 to 0.01. That corner rests on
+  ~66 (ages 0–5) and ~26 (ages 6–13) expected child-periods, so it looks like a measurement /
+  mean-reversion feature rather than production.
+- **Nonparametric fixed-posterior frequencies** echo whichever model produced the posteriors at
+  the thin θ=4 low-I cells; stable at thick cells. Interpolation matters only at θ=4, I ≤ 2.
+- **Conclusion**: per-skill ordered robit stays the benchmark.
+
+Possible follow-up: rerun OC/OS and t± dropping the (θ=4, I=1) cell, under per-skill and
+saturated index, to confirm no verdict rests on it.
+
+Code: `OrderedRobitSatV3` in `src/parametric_models_v3_robit.jl`; `NonparamTransitionV3` in
+`src/nonparametric_transition_v3.jl` (exploratory); modes `nnwarm`, `refine`, `quad`
+(WARM_FROM, QUAD_SEED), `np`, `sat` in `scripts/run_v3_eps_ordrobit.jl`.
 
 ## Simple ordered-robit pipeline (2026-11-17 → 20; exploratory, not in the paper)
 

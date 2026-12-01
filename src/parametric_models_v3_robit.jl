@@ -130,7 +130,36 @@ per_theta_quad_from_per_theta(s::OrderedRobitPerThetaV3) =
     OrderedRobitPerThetaQuadV3(copy(s.c_raw), copy(s.μ), copy(s.β_raw), zeros(length(s.β_raw)), s.γP, s.γω, s.ν)
 
 
-const OrdRobitSpec = Union{OrderedRobitAddV3, OrderedRobitPerThetaV3, OrderedRobitPerThetaQuadV3}
+# ── Saturated index: a free location for every (θ, I) cell (2026-11-21) ──
+#   η(θ, I) free, η(1, 1) = 0; regimes enter as in the other specs (γ_P·θ^P + γ_ω·ω).
+#   r_θ − 1 cutpoints + r_θ·r_I − 1 locations + 2 regime coefficients. Nests PerTheta and PerThetaQuad.
+struct OrderedRobitSatV3
+    c_raw::Vector{Float64}
+    η::Vector{Float64}        # r_θ·r_I − 1 free locations, column-major over (θ, I), η(1,1) = 0 omitted
+    γP::Float64
+    γω::Float64
+    ν::Float64
+end
+pack_ordrobit(s::OrderedRobitSatV3) = vcat(s.c_raw, s.η, s.γP, s.γω)
+function unpack_ordrobit(::Type{OrderedRobitSatV3}, v, r_θ, ν)
+    nc = r_θ - 1; nη = length(v) - nc - 2
+    OrderedRobitSatV3(collect(v[1:nc]), collect(v[nc+1:nc+nη]), v[end-1], v[end], ν)
+end
+function _ordrobit_index(::Type{OrderedRobitSatV3}, v::AbstractVector{T}, r_θ, r_I, kP, kω, θ_grid, I_grid) where T
+    nc = r_θ - 1; nη = r_θ * r_I - 1
+    η = reshape(vcat(zero(T), v[nc+1:nc+nη]), r_θ, r_I)
+    gP, gω = v[nc+nη+1], v[nc+nη+2]
+    η .+ (gP * kP + gω * kω)
+end
+"""Exact embedding of a PerTheta / PerThetaQuad spec into the saturated index (same Π)."""
+function sat_from_spec(s, r_θ::Int, r_I::Int)
+    S = typeof(s); v = pack_ordrobit(s)
+    η = _ordrobit_index(S, v, r_θ, r_I, 0.0, 0.0, 1.0:r_θ, 1.0:r_I)     # regime part zeroed
+    c = _unpack_survivor_cutoffs(s.c_raw) .+ η[1, 1]
+    OrderedRobitSatV3(_pack_survivor_cutoffs(c), vec(η .- η[1, 1])[2:end], s.γP, s.γω, s.ν)
+end
+
+const OrdRobitSpec = Union{OrderedRobitAddV3, OrderedRobitPerThetaV3, OrderedRobitPerThetaQuadV3, OrderedRobitSatV3}
 
 # ── Dispatches for the V3 EM machinery ──
 _pack_spec(s::OrdRobitSpec) = pack_ordrobit(s)
